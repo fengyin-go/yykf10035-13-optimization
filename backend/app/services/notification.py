@@ -18,6 +18,70 @@ class NotificationService(BaseModuleService):
     ACTION_RULES = {"审核发布": "已发布", "追加接收": "草稿", "撤销发布": "已撤销"}
     NEGATIVE_ACTIONS = ["撤销发布"]
 
+    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+        """核准质量送审提醒前，先按分站送审凭据校验站点、评估轮次和收件方。"""
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        if action == "审核发布" and entry.get("送审单号"):
+            from app.services import SERVICES
+            quality_svc = SERVICES["quality"]
+            ok, message = quality_svc.validate_submission_for_publish(entry)
+            if not ok:
+                return None, message
+            entry, message = super().run_action(entry_id, action)
+            entry["发布状态"] = entry["status"]
+            quality_svc.mark_submission_delivered(entry["送审单号"])
+            return entry, message
+        return super().run_action(entry_id, action)
+
+    def create_submission_notice(self, submission: dict[str, Any]) -> dict[str, Any]:
+        """按送审凭据生成待审核的整改/更正提醒，收件方为凭据登记的气象中心。"""
+        score = submission["评分"]
+        station = submission["站点代码"]
+        if submission["提醒类型"] == "评分更正":
+            content = f"站点{station}质量评分更正为{score}分，请气象中心复核"
+            if score < 60:
+                content += "，仍需整改"
+            revoke_cond = "更正复核完成后撤销"
+        else:
+            content = f"站点{station}数据质量低分提醒（{score}分），请气象中心审核整改"
+            revoke_cond = "质量回升至60分以上"
+        rows = store.rows(self.MODULE)
+        next_id = max((int(r.get("id", 0)) for r in rows), default=0) + 1
+        entry = {
+            "id": next_id,
+            "预警内容": content,
+            "发布范围": submission["收件方"],
+            "发布渠道": "系统通知",
+            "发布时间": datetime.now().strftime("%Y-%m-%d %H:%M"),
+            "接收确认": "待确认",
+            "撤销条件": revoke_cond,
+            "发布状态": "待审核",
+            "备注说明": f"送审单号:{submission['单号']}",
+            "送审单号": submission["单号"],
+            "站点代码": station,
+            "评估轮次": submission["评估轮次"],
+            "评分": score,
+            "status": "待审核",
+            "pending": True,
+            "abnormal": score < 60,
+        }
+        rows.append(entry)
+        return entry
+
+    def confirm_receipt(self, entry_id: int) -> tuple[dict[str, Any] | None, str]:
+        """办结已发布预警的渠道接收确认。"""
+        entry = store.find(self.MODULE, entry_id)
+        if entry is None:
+            return None, f"{self.ENTITY} {entry_id} 不存在或已归档"
+        if entry.get("status") != "已发布":
+            return None, "仅已发布的预警可办结接收确认"
+        if entry.get("接收确认") == "已确认":
+            return entry, "接收确认此前已办结"
+        entry["接收确认"] = "已确认"
+        return entry, "接收确认已办结"
+
     def publish_by_channel(self, content: str, scope: str, channel: str, source: str = "") -> dict[str, Any]:
         """按渠道发布预警：系统通知、短信、邮件三种渠道。"""
         rows = store.rows(self.MODULE)

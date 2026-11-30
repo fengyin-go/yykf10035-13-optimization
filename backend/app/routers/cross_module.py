@@ -3,6 +3,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException
 
+from app.schemas import (
+    ScoreCorrectionPayload,
+    SubmissionClosePayload,
+    SubmissionPreparePayload,
+    SubmissionSubmitPayload,
+)
 from app.services import SERVICES
 
 router = APIRouter(prefix="/api/cross", tags=["跨模块操作"])
@@ -22,6 +28,101 @@ def quality_report() -> dict:
     quality_svc = SERVICES["quality"]
     report = quality_svc.generate_quality_report()
     return {"ok": True, "report": report}
+
+
+@router.get("/quality/low-score-stations")
+def low_score_stations(line: str | None = None, threshold: float = 60.0) -> dict:
+    """扫描低分站点并带上当轮送审凭据状态，供值班员多选送审。"""
+    quality_svc = SERVICES["quality"]
+    items = quality_svc.low_score_stations(line=line, threshold=threshold)
+    return {"ok": True, "stations": items, "total": len(items)}
+
+
+@router.get("/quality/submissions")
+def list_submissions(eval_round: str | None = None) -> dict:
+    """列出送审凭据（默认当前评估轮次）。"""
+    quality_svc = SERVICES["quality"]
+    items = quality_svc.list_submissions(eval_round)
+    return {"ok": True, "submissions": items, "total": len(items)}
+
+
+@router.post("/quality/submissions/prepare")
+def prepare_submissions(payload: SubmissionPreparePayload) -> dict:
+    """为选中站点开具送审凭据；已有凭据的站沿用原单号，断线重试不重复开单。"""
+    quality_svc = SERVICES["quality"]
+    result = quality_svc.prepare_submissions(payload.station_codes, payload.eval_round)
+    return {"ok": True, "data": result}
+
+
+@router.post("/quality/submissions/submit")
+def submit_submissions(payload: SubmissionSubmitPayload) -> dict:
+    """把待送审凭据交气象中心审核；每站独立办理，待送站可单独接续。"""
+    quality_svc = SERVICES["quality"]
+    result = quality_svc.submit_submissions(
+        station_codes=payload.station_codes,
+        ticket_nos=payload.ticket_nos,
+        eval_round=payload.eval_round,
+    )
+    return {"ok": True, "data": result}
+
+
+@router.post("/quality/submissions/correct")
+def correct_score(payload: ScoreCorrectionPayload) -> dict:
+    """评分更正：与渠道确认冲突时保留原发布记录，另起更正凭据送出。"""
+    quality_svc = SERVICES["quality"]
+    result, message = quality_svc.correct_score(
+        payload.station_code, payload.new_score, payload.eval_round
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail=message)
+    return {"ok": True, "message": message, "data": result}
+
+
+@router.get("/quality/submissions/summary")
+def submission_summary(eval_round: str | None = None) -> dict:
+    """送审汇总：已送达、等审核、已关闭分开统计，并核对与预警发布一致。"""
+    quality_svc = SERVICES["quality"]
+    return {"ok": True, "data": quality_svc.submission_summary(eval_round)}
+
+
+@router.get("/quality/submissions/{ticket_no}/deliverability")
+def check_deliverability(ticket_no: str) -> dict:
+    """值班员从评估页核实原提醒是否还可送达，或须单独关闭。"""
+    quality_svc = SERVICES["quality"]
+    result, message = quality_svc.check_deliverability(ticket_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=message)
+    return {"ok": True, "message": message, "data": result}
+
+
+@router.get("/quality/submissions/{ticket_no}/recipient-check")
+def verify_recipient(ticket_no: str) -> dict:
+    """核对凭据登记收件方与发布记录接收范围，确认接收资格。"""
+    quality_svc = SERVICES["quality"]
+    result, message = quality_svc.verify_recipient(ticket_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=message)
+    return {"ok": True, "message": message, "data": result}
+
+
+@router.post("/quality/submissions/{ticket_no}/close")
+def close_submission(ticket_no: str, payload: SubmissionClosePayload) -> dict:
+    """单独关闭一张送审凭据；待审核提醒一并撤销，已发布记录保留回查。"""
+    quality_svc = SERVICES["quality"]
+    result, message = quality_svc.close_submission(ticket_no, payload.reason)
+    if result is None:
+        raise HTTPException(status_code=404, detail=message)
+    return {"ok": True, "message": message, "data": result}
+
+
+@router.post("/notification/{entry_id}/confirm-receipt")
+def confirm_notification_receipt(entry_id: int) -> dict:
+    """办结已发布预警的渠道接收确认。"""
+    notif_svc = SERVICES["notification"]
+    entry, message = notif_svc.confirm_receipt(entry_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=message)
+    return {"ok": True, "message": message, "data": entry}
 
 
 @router.post("/observation/{entry_id}/detect-anomaly")
